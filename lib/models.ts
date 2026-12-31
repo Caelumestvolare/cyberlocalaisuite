@@ -2,6 +2,20 @@ import type { ModelEntry, WebGPUInfo } from "../types/suite";
 
 export const BUILT_IN_MODELS: ModelEntry[] = [
   {
+    id: "ollama:huihui-qwen3.5-4b-abliterated",
+    name: "Huihui Qwen3.5 4B Abliterated (Q4_K_M GGUF)",
+    family: "Qwen",
+    backend: "ollama",
+    quant: "Q4_K_M GGUF",
+    params: "4B",
+    contextLength: "32K",
+    vramGb: 3.2,
+    abliterated: true,
+    description:
+      "Local Huihui Qwen3.5 4B GGUF served by Ollama. Import the Q4_K_M file into Ollama as huihui-qwen3.5-4b-abliterated.",
+    tags: ["abliterated", "qwen", "local", "gguf", "default"],
+  },
+  {
     id: "cloud:gemini-helium",
     name: "Gemini Helium (Cloud)",
     family: "Gemini",

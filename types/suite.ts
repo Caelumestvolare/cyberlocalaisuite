@@ -5,6 +5,8 @@ export type ViewId =
   | "prompts"
   | "python"
   | "markets"
+  | "backtest"
+  | "automation"
   | "plugins"
   | "vault";
 
@@ -123,7 +125,7 @@ export interface PaperPortfolio {
 export interface ConnectorConfig {
   id: string;
   name: string;
-  provider: "robinhood_paper" | "robinhood_bridge" | "yahoo_finance" | "coingecko" | "alpaca" | "custom_rest";
+  provider: "paper_ledger" | "yahoo_finance";
   enabled: boolean;
   endpointUrl: string;
   accountLabel: string;
@@ -147,10 +149,21 @@ export interface SuiteSettings {
   activeModelId: string;
   ollamaEndpoint: string;
   ollamaModelName: string;
+  paperAutomation: PaperAutomationSettings;
   thinkingLevel: "minimal" | "low" | "medium" | "high";
   autoRefreshMarkets: boolean;
   watchlist: string[];
   selectedSymbol: string;
+}
+
+export interface PaperAutomationSettings {
+  enabled: boolean;
+  symbols: string[];
+  maxOrderUsd: number;
+  maxDailyLossUsd: number;
+  dayStartDate: string | null;
+  dayStartEquity: number | null;
+  haltedDate: string | null;
 }
 
 export interface SuiteData {
@@ -192,4 +205,30 @@ export interface PythonRunResult {
   result?: string;
   durationMs: number;
   error?: string;
+}
+
+export interface BacktestTrade {
+  symbol: string;
+  side: "buy" | "sell";
+  date: string;
+  qty: number;
+  price: number;
+  value: number;
+}
+
+export interface BacktestResult {
+  symbol: string;
+  startDate: string;
+  endDate: string;
+  startingCash: number;
+  endingValue: number;
+  returnPct: number;
+  maxDrawdownPct: number;
+  strategy: {
+    name: "sma_crossover";
+    fastPeriod: number;
+    slowPeriod: number;
+    stake: number;
+  };
+  trades: BacktestTrade[];
 }
