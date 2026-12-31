@@ -59,6 +59,7 @@ import { PluginsView } from "./components/PluginsView";
 import { VaultView } from "./components/VaultView";
 import { BacktestView } from "./components/BacktestView";
 import { AutomationView } from "./components/AutomationView";
+import { BrokerView } from "./components/BrokerView";
 
 const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: typeof MessageSquare }> = [
   { id: "chat", label: "Chat", icon: MessageSquare },
@@ -69,6 +70,7 @@ const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: typeof MessageSquare }
   { id: "markets", label: "Market Feeds", icon: TrendingUp },
   { id: "backtest", label: "Backtest", icon: TrendingUp },
   { id: "automation", label: "Automation", icon: TrendingUp },
+  { id: "broker", label: "Live Broker", icon: ShieldCheck },
   { id: "plugins", label: "Plugins", icon: Puzzle },
   { id: "vault", label: "Vault", icon: ShieldCheck },
 ];
@@ -82,6 +84,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   markets: "Stock Market Feeds & Paper Trading",
   backtest: "Stock Backtests",
   automation: "Paper Automation",
+  broker: "Robinhood Automation",
   plugins: "Modular Plugins",
   vault: "Encryption Vault",
 };
@@ -939,6 +942,8 @@ export default function App() {
           onClick={() => setMobileNavOpen(false)}
         />
       )}
+
+      {view === "broker" && <BrokerView />}
 
       {/* Primary Sidebar */}
       <aside

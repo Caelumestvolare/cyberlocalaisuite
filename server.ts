@@ -284,6 +284,79 @@ function runLocalBacktest(
   });
 }
 
+async function proxyBrokerControl(
+  req: Request,
+  res: Response,
+  endpoint: "status" | "account" | "arm" | "stop"
+): Promise<void> {
+  const expectedEmail = process.env.BROKER_OPERATOR_EMAIL?.trim().toLowerCase();
+  const executorUrl = process.env.BROKER_EXECUTOR_URL?.trim().replace(/\/+$/, "");
+  if (!expectedEmail || !executorUrl) {
+    res.status(503).json({ error: "Broker executor is not configured on this app." });
+    return;
+  }
+
+  const authenticatedHeader = req.get("x-goog-authenticated-user-email") ?? "";
+  const authenticatedEmail = authenticatedHeader
+    .replace(/^accounts\.google\.com:/i, "")
+    .trim()
+    .toLowerCase();
+  if (!authenticatedEmail || authenticatedEmail !== expectedEmail) {
+    res.status(403).json({ error: "This Google account is not authorized to control the broker." });
+    return;
+  }
+  if (endpoint === "arm" && req.body?.reconciled !== true) {
+    res.status(400).json({ error: "Explicit broker reconciliation confirmation is required." });
+    return;
+  }
+
+  try {
+    const tokenUrl = new URL(
+      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+    );
+    tokenUrl.searchParams.set("audience", executorUrl);
+    tokenUrl.searchParams.set("format", "full");
+    const tokenResponse = await fetch(tokenUrl, {
+      headers: { "Metadata-Flavor": "Google" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!tokenResponse.ok) {
+      throw new Error(`Metadata server returned HTTP ${tokenResponse.status}.`);
+    }
+    const token = await tokenResponse.text();
+    const executorPath =
+      endpoint === "status" || endpoint === "account"
+        ? endpoint
+        : `control/${endpoint}`;
+    const requestHeaders: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
+    const requestBody =
+      endpoint === "arm" ? JSON.stringify({ reconciled: true }) : undefined;
+    if (requestBody) requestHeaders["Content-Type"] = "application/json";
+    const response = await fetch(`${executorUrl}/${executorPath}`, {
+      method: endpoint === "status" || endpoint === "account" ? "GET" : "POST",
+      headers: requestHeaders,
+      body: requestBody,
+      signal: AbortSignal.timeout(12_000),
+    });
+    const payload = (await response.json().catch(() => ({}))) as {
+      detail?: string;
+      error?: string;
+    };
+    if (!response.ok) {
+      res.status(response.status).json({
+        error: payload.detail || payload.error || "Broker executor request failed.",
+      });
+      return;
+    }
+    res.json(payload);
+  } catch (error) {
+    console.error("Broker executor proxy failed:", error);
+    res.status(502).json({ error: "Broker executor could not be reached." });
+  }
+}
+
 async function fetchYahooQuote(
   rawSymbol: string,
   range = "1d",
@@ -376,6 +449,19 @@ function createApp() {
       cloudAvailable: Boolean(process.env.GEMINI_API_KEY),
       serverTime: new Date().toISOString(),
     });
+  });
+
+  app.get("/api/broker/status", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "status");
+  });
+  app.get("/api/broker/account", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "account");
+  });
+  app.post("/api/broker/arm", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "arm");
+  });
+  app.post("/api/broker/stop", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "stop");
   });
 
   app.post("/api/chat", async (req: Request, res: Response) => {

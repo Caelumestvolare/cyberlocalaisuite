@@ -7,6 +7,7 @@ export type ViewId =
   | "markets"
   | "backtest"
   | "automation"
+  | "broker"
   | "plugins"
   | "vault";
 
