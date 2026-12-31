@@ -1,0 +1,488 @@
+import "dotenv/config";
+import express, { type Request, type Response } from "express";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { GoogleGenAI } from "@google/genai";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const isProd = process.env.NODE_ENV === "production";
+
+const REPO_ID_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const SYMBOL_RE = /^[A-Za-z0-9.\-^=]{1,16}$/;
+const VALID_RANGES = new Set(["1d", "5d", "1mo", "3mo", "6mo", "1y"]);
+const VALID_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h", "1d", "1wk"]);
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+}
+
+function mapCloudModel(requested?: string): string {
+  const allowed = new Set(["gemini-helium", "gemini-3.5-flash-lite"]);
+  if (requested && allowed.has(requested)) {
+    return requested;
+  }
+  return "gemini-helium";
+}
+
+interface IncomingMessage {
+  role: "user" | "assistant" | "system";
+  content: string;
+}
+
+interface IncomingFileContext {
+  name: string;
+  content: string;
+}
+
+interface IncomingPluginMeta {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+interface YahooQuoteResult {
+  symbol: string;
+  shortName: string;
+  currency: string;
+  exchange: string;
+  price: number;
+  previousClose: number;
+  change: number;
+  changePercent: number;
+  dayHigh: number;
+  dayLow: number;
+  volume: number;
+  marketState: string;
+  updatedAt: string;
+  series: Array<{ time: number; price: number }>;
+  source: "yahoo_finance";
+}
+
+async function fetchYahooQuote(
+  rawSymbol: string,
+  range = "1d",
+  interval = "5m"
+): Promise<YahooQuoteResult> {
+  const symbol = rawSymbol.trim().toUpperCase();
+  if (!SYMBOL_RE.test(symbol)) {
+    throw new Error(`Invalid ticker symbol: ${rawSymbol}`);
+  }
+  const safeRange = VALID_RANGES.has(range) ? range : "1d";
+  const safeInterval = VALID_INTERVALS.has(interval) ? interval : "5m";
+
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(safeRange)}&interval=${encodeURIComponent(safeInterval)}&includePrePost=false`;
+  const resp = await fetch(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (!resp.ok) {
+    throw new Error(`Market feed returned HTTP ${resp.status} for ${symbol}`);
+  }
+
+  const data = (await resp.json()) as {
+    chart?: {
+      result?: Array<{
+        meta?: Record<string, unknown>;
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{ close?: Array<number | null>; volume?: Array<number | null> }>;
+        };
+      }>;
+      error?: { description?: string } | null;
+    };
+  };
+
+  const result = data.chart?.result?.[0];
+  if (!result || !result.meta) {
+    const desc = data.chart?.error?.description || `No data found for ${symbol}`;
+    throw new Error(desc);
+  }
+
+  const meta = result.meta;
+  const price = Number(meta.regularMarketPrice ?? 0);
+  const previousClose = Number(
+    meta.chartPreviousClose ?? meta.previousClose ?? price
+  );
+  const change = price - previousClose;
+  const changePercent = previousClose ? (change / previousClose) * 100 : 0;
+
+  const timestamps = Array.isArray(result.timestamp) ? result.timestamp : [];
+  const closes = result.indicators?.quote?.[0]?.close ?? [];
+  const series: Array<{ time: number; price: number }> = [];
+
+  for (let i = 0; i < timestamps.length; i += 1) {
+    const c = closes[i];
+    if (typeof c === "number" && Number.isFinite(c)) {
+      series.push({ time: timestamps[i] * 1000, price: c });
+    }
+  }
+
+  return {
+    symbol: String(meta.symbol || symbol),
+    shortName: String(meta.shortName || meta.longName || symbol),
+    currency: String(meta.currency || "USD"),
+    exchange: String(meta.exchangeName || "MARKET"),
+    price,
+    previousClose,
+    change,
+    changePercent,
+    dayHigh: Number(meta.regularMarketDayHigh ?? price),
+    dayLow: Number(meta.regularMarketDayLow ?? price),
+    volume: Number(meta.regularMarketVolume ?? 0),
+    marketState: String(meta.marketState || "LIVE"),
+    updatedAt: new Date().toISOString(),
+    series: series.slice(-90),
+    source: "yahoo_finance",
+  };
+}
+
+function createApp() {
+  const app = express();
+  app.use(express.json({ limit: "2mb" }));
+
+  app.get("/api/health", (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      cloudAvailable: Boolean(process.env.GEMINI_API_KEY),
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.post("/api/chat", async (req: Request, res: Response) => {
+    const body = req.body as {
+      model?: string;
+      systemPrompt?: string;
+      messages?: IncomingMessage[];
+      attachedFiles?: IncomingFileContext[];
+      enabledPlugins?: IncomingPluginMeta[];
+      thinkingLevel?: "minimal" | "low" | "medium" | "high";
+    };
+
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    if (messages.length === 0) {
+      res.status(400).json({ error: "At least one message is required." });
+      return;
+    }
+
+    let ai: GoogleGenAI;
+    try {
+      ai = getGeminiClient();
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Cloud engine unavailable.",
+      });
+      return;
+    }
+
+    const systemParts: string[] = [];
+    if (typeof body.systemPrompt === "string" && body.systemPrompt.trim()) {
+      systemParts.push(body.systemPrompt.trim());
+    }
+
+    if (Array.isArray(body.attachedFiles) && body.attachedFiles.length > 0) {
+      const filesBlock = body.attachedFiles
+        .slice(0, 8)
+        .map(
+          (f) =>
+            `--- Attached File: ${String(f.name).slice(0, 120)} ---\n${String(f.content).slice(0, 24000)}`
+        )
+        .join("\n\n");
+      systemParts.push(`Workspace Context Files:\n${filesBlock}`);
+    }
+
+    if (Array.isArray(body.enabledPlugins) && body.enabledPlugins.length > 0) {
+      const toolSummary = body.enabledPlugins
+        .slice(0, 12)
+        .map(
+          (p) =>
+            `- ${String(p.name)}: ${String(p.description)} (params: ${JSON.stringify(p.parameters ?? {})})`
+        )
+        .join("\n");
+      systemParts.push(
+        `The user has the following modular client-side tool plugins enabled in their suite. You may reference them, suggest running them, or emit clean Python/JSON payloads compatible with them:\n${toolSummary}`
+      );
+    }
+
+    const systemInstruction = systemParts.join("\n\n") || undefined;
+
+    // Convert prior messages into Interactions API step replay format
+    const inputSteps: Array<Record<string, unknown>> = [];
+    for (const msg of messages.slice(-24)) {
+      const content = String(msg.content ?? "").slice(0, 32000);
+      if (!content.trim()) continue;
+      if (msg.role === "assistant") {
+        inputSteps.push({
+          type: "model_output",
+          content: [{ type: "text", text: content }],
+        });
+      } else if (msg.role === "user") {
+        inputSteps.push({
+          type: "user_input",
+          content: [{ type: "text", text: content }],
+        });
+      }
+    }
+
+    const lastMsg = messages[messages.length - 1];
+    if (!lastMsg || lastMsg.role !== "user") {
+      res.status(400).json({ error: "Final message must be from the user." });
+      return;
+    }
+
+    const model = mapCloudModel(body.model);
+    const generationConfig: Record<string, unknown> = {};
+    const validThinking = new Set(["minimal", "low", "medium", "high"]);
+    if (body.thinkingLevel && validThinking.has(body.thinkingLevel)) {
+      if (model === "gemini-helium" || body.thinkingLevel !== "minimal") {
+        generationConfig.thinking_level = body.thinkingLevel;
+      }
+    }
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const interactionInput =
+        inputSteps.length === 1
+          ? String(lastMsg.content ?? "")
+          : (inputSteps as never);
+
+      const stream = await ai.interactions.create({
+        model,
+        input: interactionInput,
+        system_instruction: systemInstruction,
+        generation_config:
+          Object.keys(generationConfig).length > 0
+            ? (generationConfig as never)
+            : undefined,
+        stream: true,
+        store: false,
+      });
+
+      for await (const event of stream) {
+        if (
+          event.event_type === "step.delta" &&
+          event.delta &&
+          event.delta.type === "text" &&
+          event.delta.text
+        ) {
+          writeEvent({ type: "delta", text: event.delta.text });
+        }
+      }
+      writeEvent({ type: "done" });
+      res.end();
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Failed to generate cloud response.";
+      writeEvent({ type: "error", error: message });
+      res.end();
+    }
+  });
+
+  app.get("/api/hf/search", async (req: Request, res: Response) => {
+    const query = String(req.query.q ?? "abliterated qwen")
+      .trim()
+      .slice(0, 80);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 12, 1), 24);
+
+    try {
+      const url = `https://huggingface.co/api/models?search=${encodeURIComponent(query)}&sort=downloads&direction=-1&limit=${limit}`;
+      const resp = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) {
+        res.status(502).json({
+          error: `HuggingFace API returned HTTP ${resp.status}.`,
+        });
+        return;
+      }
+      const models = (await resp.json()) as Array<Record<string, unknown>>;
+      const normalized = models.map((m) => ({
+        id: String(m.id ?? ""),
+        author: String(m.author ?? String(m.id ?? "").split("/")[0] ?? ""),
+        downloads: Number(m.downloads ?? 0),
+        likes: Number(m.likes ?? 0),
+        pipeline_tag: String(m.pipeline_tag ?? "text-generation"),
+        tags: Array.isArray(m.tags) ? m.tags.slice(0, 12).map(String) : [],
+        lastModified: String(m.lastModified ?? ""),
+        gated: Boolean(m.gated),
+      }));
+      res.json({ query, results: normalized });
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Unable to reach HuggingFace Hub right now.",
+      });
+    }
+  });
+
+  app.get("/api/hf/model", async (req: Request, res: Response) => {
+    const repoId = String(req.query.id ?? "").trim();
+    if (!REPO_ID_RE.test(repoId)) {
+      res.status(400).json({
+        error: "Invalid HuggingFace repository ID (expected owner/model).",
+      });
+      return;
+    }
+    try {
+      const url = `https://huggingface.co/api/models/${repoId
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`;
+      const resp = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) {
+        res.status(resp.status === 404 ? 404 : 502).json({
+          error: `HuggingFace returned HTTP ${resp.status} for ${repoId}.`,
+        });
+        return;
+      }
+      const m = (await resp.json()) as Record<string, unknown>;
+      const siblings = Array.isArray(m.siblings)
+        ? (m.siblings as Array<{ rfilename?: string }>)
+            .map((s) => String(s.rfilename ?? ""))
+            .filter(Boolean)
+            .slice(0, 40)
+        : [];
+      res.json({
+        id: String(m.id ?? repoId),
+        downloads: Number(m.downloads ?? 0),
+        likes: Number(m.likes ?? 0),
+        pipeline_tag: String(m.pipeline_tag ?? "text-generation"),
+        tags: Array.isArray(m.tags) ? m.tags.slice(0, 20).map(String) : [],
+        library_name: String(m.library_name ?? ""),
+        lastModified: String(m.lastModified ?? ""),
+        files: siblings,
+        hasGGUF: siblings.some((f) => f.toLowerCase().endsWith(".gguf")),
+        hasMLC:
+          String(m.id ?? "").toLowerCase().includes("mlc") ||
+          siblings.some((f) => f.includes("mlc-chat-config.json")),
+        hasONNX: siblings.some((f) => f.toLowerCase().endsWith(".onnx")),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Unable to inspect HuggingFace repository.",
+      });
+    }
+  });
+
+  app.get("/api/market/quote", async (req: Request, res: Response) => {
+    const symbol = String(req.query.symbol ?? "NVDA").trim().toUpperCase();
+    const range = String(req.query.range ?? "1d").trim();
+    const interval = String(req.query.interval ?? "5m").trim();
+
+    if (!SYMBOL_RE.test(symbol)) {
+      res.status(400).json({ error: "Invalid ticker symbol format." });
+      return;
+    }
+
+    try {
+      const quote = await fetchYahooQuote(symbol, range, interval);
+      res.json(quote);
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : `Failed to fetch live quote for ${symbol}.`,
+      });
+    }
+  });
+
+  app.get("/api/market/quotes", async (req: Request, res: Response) => {
+    const raw = String(req.query.symbols ?? "NVDA,AAPL,TSLA,SPY,BTC-USD,ETH-USD");
+    const symbols = raw
+      .split(",")
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => SYMBOL_RE.test(s))
+      .slice(0, 14);
+
+    if (symbols.length === 0) {
+      res.status(400).json({ error: "No valid ticker symbols provided." });
+      return;
+    }
+
+    const results: YahooQuoteResult[] = [];
+    const errors: Array<{ symbol: string; error: string }> = [];
+
+    await Promise.all(
+      symbols.map(async (sym) => {
+        try {
+          const q = await fetchYahooQuote(sym, "1d", "15m");
+          results.push(q);
+        } catch (err) {
+          errors.push({
+            symbol: sym,
+            error: err instanceof Error ? err.message : "Feed unavailable",
+          });
+        }
+      })
+    );
+
+    const order = new Map(symbols.map((s, idx) => [s, idx]));
+    results.sort((a, b) => (order.get(a.symbol) ?? 99) - (order.get(b.symbol) ?? 99));
+
+    res.json({ quotes: results, errors, updatedAt: new Date().toISOString() });
+  });
+
+  return app;
+}
+
+async function start() {
+  const app = createApp();
+
+  if (!isProd) {
+    const { createServer } = await import("vite");
+    const vite = await createServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, "dist");
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get("*", (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, "index.html"));
+      });
+    }
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`CipherLocal AI Suite server listening on port ${PORT}`);
+  });
+}
+
+start().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});

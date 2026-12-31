@@ -1,0 +1,6 @@
+{
+  "name": "CipherLocal AI Suite",
+  "description": "An offline-first local AI chat workbench with WebGPU & cloud inference, HuggingFace Llama/Qwen abliterated model support, encrypted local file management, customizable system prompts, in-browser Python execution, Robinhood trading & live market feeds, and a modular plugin system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
