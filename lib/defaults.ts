@@ -21,10 +21,10 @@ export const DEFAULT_PROMPTS: SystemPromptPreset[] = [
   },
   {
     id: "prompt-quant",
-    name: "Quant & Robinhood Strategy Analyst",
+    name: "Stock Quant Strategy Analyst",
     category: "Quant",
     content:
-      "You are an institutional-grade quantitative trading analyst. Focus on risk-adjusted returns, drawdown control, position sizing (Kelly fraction / volatility targeting), options Greeks, and backtestable Python logic compatible with the local Robinhood paper sandbox and live Yahoo Finance feed.",
+      "You are a quantitative stock research analyst. Focus on risk-adjusted returns, drawdown control, position sizing, and backtestable Python logic compatible with the local paper ledger and Yahoo Finance data.",
     thinkingLevel: "high",
     updatedAt: NOW(),
   },
@@ -105,33 +105,17 @@ else:
   },
   {
     id: "file-notes-md",
-    name: "robinhood_bridge_guide.md",
-    path: "/workspace/robinhood_bridge_guide.md",
+    name: "local_quant_guide.md",
+    path: "/workspace/local_quant_guide.md",
     language: "markdown",
-    content: `# Local Robinhood Trading Bridge
+    content: `# Local Stock Paper Trading and Backtests
 
-CipherLocal includes a built-in **Paper Trading Ledger** encrypted inside your browser vault so you can test orders against live quotes immediately.
-
-## Connecting Your Own Local Robinhood Relay
-
-Because browsers cannot bypass CORS or hold brokerage session cookies safely against third-party origins, run a tiny local bridge on your machine when trading live with \`robin_stocks\`:
-
-\`\`\`python
-# Local bridge example (run on your own workstation, never expose publicly)
-# pip install flask flask-cors robin_stocks
-from flask import Flask, jsonify
-import robin_stocks.robinhood as r
-
-app = Flask(__name__)
-
-@app.get("/positions")
-def positions():
-    return jsonify(r.build_holdings())
-\`\`\`
-
-Point the **Robinhood Local Relay** connector in the **Market Feeds** tab to \`http://127.0.0.1:8787\`. All configuration notes remain stored exclusively in your local AES-256-GCM vault.
+Market Feeds uses Yahoo Finance quotes for stocks and records simulated orders only
+in the local paper ledger. The Backtest view runs Backtrader in a local Python
+process using daily Yahoo Finance history. A backtest never changes the ledger;
+use its explicit apply action to place a separate paper order at the current quote.
 `,
-    sizeBytes: 860,
+    sizeBytes: 430,
     updatedAt: NOW(),
   },
   {
@@ -141,10 +125,10 @@ Point the **Robinhood Local Relay** connector in the **Market Feeds** tab to \`h
     language: "json",
     content: JSON.stringify(
       {
-        desk: "Personal Multi-Asset",
+        desk: "Personal Stock Portfolio",
         riskPerTradePct: 1.5,
         maxPositionPct: 20,
-        tickers: ["NVDA", "AAPL", "TSLA", "SPY", "MSFT", "BTC-USD", "ETH-USD"],
+        tickers: ["NVDA", "AAPL", "TSLA", "SPY", "MSFT"],
       },
       null,
       2
@@ -162,43 +146,16 @@ export const DEFAULT_CONNECTORS: ConnectorConfig[] = [
     enabled: true,
     endpointUrl: "/api/market/quotes",
     accountLabel: "Public market feed (no key required)",
-    notes: "Intraday equity, ETF, index, and crypto quotes routed via the local server proxy.",
+    notes: "Intraday stock and ETF quotes routed via the local server proxy.",
   },
   {
-    id: "conn-rh-paper",
-    name: "Robinhood Paper Ledger",
-    provider: "robinhood_paper",
+    id: "conn-paper-ledger",
+    name: "Local Stock Paper Ledger",
+    provider: "paper_ledger",
     enabled: true,
     endpointUrl: "indexeddb://local-vault/portfolio",
-    accountLabel: "Encrypted local sandbox ($100,000 start)",
-    notes: "Execute simulated market and limit orders against live feed prices with local PnL tracking.",
-  },
-  {
-    id: "conn-rh-bridge",
-    name: "Robinhood Local Relay",
-    provider: "robinhood_bridge",
-    enabled: false,
-    endpointUrl: "http://127.0.0.1:8787",
-    accountLabel: "Optional local robin_stocks bridge",
-    notes: "Connects directly to your self-hosted local Python bridge for read/trade execution.",
-  },
-  {
-    id: "conn-coingecko",
-    name: "CoinGecko Spot Crypto",
-    provider: "coingecko",
-    enabled: true,
-    endpointUrl: "https://api.coingecko.com/api/v3",
-    accountLabel: "Public REST spot feed",
-    notes: "Direct crypto ticker spot pricing used by Python scripts and custom plugins.",
-  },
-  {
-    id: "conn-alpaca",
-    name: "Alpaca Markets API",
-    provider: "alpaca",
-    enabled: false,
-    endpointUrl: "https://paper-api.alpaca.markets",
-    accountLabel: "Optional external brokerage REST",
-    notes: "Configure custom paper/live brokerage endpoint inside your encrypted local vault.",
+    accountLabel: "Local simulated orders only",
+    notes: "Paper orders use current Yahoo Finance quotes and never reach a broker.",
   },
 ];
 
@@ -253,11 +210,11 @@ export const DEFAULT_PLUGINS: PluginDefinition[] = [
     name: "live_market_quote",
     version: "1.0.0",
     category: "Data",
-    description: "Fetches a live quote and intraday change summary for any stock, ETF, or crypto ticker.",
+    description: "Fetches a live quote and intraday change summary for a stock or ETF ticker.",
     enabled: true,
     builtIn: true,
     parametersSchema: {
-      symbol: { type: "string", description: "Ticker symbol (e.g. NVDA, AAPL, BTC-USD)", default: "NVDA" },
+      symbol: { type: "string", description: "Stock or ETF ticker symbol (e.g. NVDA, AAPL, SPY)", default: "NVDA" },
     },
     handlerCode: `const symbol = String(params.symbol || "NVDA").toUpperCase();
 const quote = await ctx.fetchQuote(symbol);
@@ -275,7 +232,7 @@ return {
   },
   {
     id: "plugin-portfolio-snapshot",
-    name: "robinhood_portfolio_snapshot",
+    name: "paper_portfolio_snapshot",
     version: "1.0.0",
     category: "Trading",
     description: "Returns cash balance, open positions, and recent order count from the encrypted local paper ledger.",
@@ -381,18 +338,19 @@ export function createInitialSuiteData(): SuiteData {
       {
         id: initialConversationId,
         title: "Welcome & Local Suite Setup",
-        modelId: "cloud:gemini-helium",
+        modelId: "ollama:huihui-qwen3.5-4b-abliterated",
         systemPromptId: "prompt-default",
         messages: [
           {
             id: "msg-welcome-1",
             role: "assistant",
-            content: `Welcome to **CipherLocal AI Suite** — your dark-mode workbench for local and cloud AI inference, encrypted workspace files, in-browser Python execution, live market feeds, and custom plugins.
+            content: `Welcome to **CipherLocal AI Suite** — your dark-mode workbench for local and cloud AI inference, encrypted workspace files, in-browser Python execution, stock paper trading, and local Backtrader backtests.
 
 ### What you can run right now
 - **Chat with Cloud, WebGPU, or Ollama**: Switch seamlessly between cloud streaming, browser-native WebGPU models (\`Llama 3.2\`, \`Qwen2.5\`), or your local Ollama/llama.cpp server hosting HuggingFace **abliterated Qwen & Llama** checkpoints.
 - **Run Python directly in chat**: Click **Run in Python** on any Python code block below to execute it in-browser via Pyodide with live market quote access.
-- **Encrypt everything locally**: Open **Vault** to enable **AES-256-GCM** end-to-end encryption (PBKDF2 250k rounds) over all chats, files, prompts, and Robinhood paper positions.
+- **Backtest stocks locally**: Run configurable SMA-crossover simulations through Backtrader using historical Yahoo Finance data. Results never alter the paper ledger unless you apply a trade.
+- **Encrypt everything locally**: Open **Vault** to enable **AES-256-GCM** end-to-end encryption (PBKDF2 250k rounds) over all chats, files, prompts, and paper positions.
 
 \`\`\`python
 import math
@@ -401,8 +359,8 @@ print("CipherLocal Python runtime check:", ", ".join(tickers))
 print("Annualized volatility example (daily 1.8%):", round(0.018 * math.sqrt(252) * 100, 2), "%")
 \`\`\``,
             timestamp: createdAt,
-            modelName: "Gemini Helium (Cloud)",
-            backend: "cloud",
+            modelName: "Huihui Qwen3.5 4B Abliterated (Ollama)",
+            backend: "ollama",
           },
         ],
         attachedFileIds: [],
@@ -418,12 +376,21 @@ print("Annualized volatility example (daily 1.8%):", round(0.018 * math.sqrt(252
     portfolio: DEFAULT_PORTFOLIO,
     plugins: DEFAULT_PLUGINS,
     settings: {
-      activeModelId: "cloud:gemini-helium",
+      activeModelId: "ollama:huihui-qwen3.5-4b-abliterated",
       ollamaEndpoint: "http://127.0.0.1:11434",
-      ollamaModelName: "hf.co/mlabonne/Qwen2.5-7B-Instruct-abliterated",
+      ollamaModelName: "huihui-qwen3.5-4b-abliterated",
+      paperAutomation: {
+        enabled: false,
+        symbols: ["NVDA", "AAPL", "TSLA", "SPY", "MSFT"],
+        maxOrderUsd: 25,
+        maxDailyLossUsd: 100,
+        dayStartDate: null,
+        dayStartEquity: null,
+        haltedDate: null,
+      },
       thinkingLevel: "medium",
       autoRefreshMarkets: false,
-      watchlist: ["NVDA", "AAPL", "TSLA", "SPY", "MSFT", "BTC-USD", "ETH-USD"],
+      watchlist: ["NVDA", "AAPL", "TSLA", "SPY", "MSFT"],
       selectedSymbol: "NVDA",
     },
     schemaVersion: 1,

@@ -1,18 +1,21 @@
 import "dotenv/config";
 import express, { type Request, type Response } from "express";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+import { isStockSymbol } from "./lib/marketSymbols";
+import type { BacktestResult } from "./types/suite";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || "127.0.0.1";
 const isProd = process.env.NODE_ENV === "production";
 
 const REPO_ID_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const SYMBOL_RE = /^[A-Za-z0-9.\-^=]{1,16}$/;
 const VALID_RANGES = new Set(["1d", "5d", "1mo", "3mo", "6mo", "1y"]);
 const VALID_INTERVALS = new Set(["1m", "5m", "15m", "30m", "1h", "1d", "1wk"]);
 
@@ -69,13 +72,298 @@ interface YahooQuoteResult {
   source: "yahoo_finance";
 }
 
+interface HistoricalBar {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+interface BacktestInput {
+  symbol: string;
+  startDate: string;
+  endDate: string;
+  startingCash: number;
+  strategy: {
+    fastPeriod: number;
+    slowPeriod: number;
+    stake: number;
+  };
+}
+
+function parseBacktestInput(body: unknown): BacktestInput | null {
+  if (!body || typeof body !== "object") return null;
+  const value = body as Record<string, unknown>;
+  const strategy =
+    value.strategy && typeof value.strategy === "object"
+      ? (value.strategy as Record<string, unknown>)
+      : {};
+  const symbol =
+    typeof value.symbol === "string" ? value.symbol.trim().toUpperCase() : "";
+  const startDate = typeof value.startDate === "string" ? value.startDate : "";
+  const endDate = typeof value.endDate === "string" ? value.endDate : "";
+  const startingCash = Number(value.startingCash);
+  const fastPeriod = Number(strategy.fastPeriod);
+  const slowPeriod = Number(strategy.slowPeriod);
+  const stake = Number(strategy.stake);
+  const dateIsValid = (date: string) =>
+    /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+    !Number.isNaN(Date.parse(`${date}T00:00:00.000Z`)) &&
+    new Date(`${date}T00:00:00.000Z`).toISOString().slice(0, 10) === date;
+
+  if (
+    !isStockSymbol(symbol) ||
+    !dateIsValid(startDate) ||
+    !dateIsValid(endDate) ||
+    startDate >= endDate ||
+    Date.parse(`${endDate}T00:00:00.000Z`) > Date.now() ||
+    Date.parse(`${endDate}T00:00:00.000Z`) -
+      Date.parse(`${startDate}T00:00:00.000Z`) >
+      10 * 366 * 24 * 60 * 60 * 1000 ||
+    !Number.isFinite(startingCash) ||
+    startingCash <= 0 ||
+    startingCash > 1_000_000_000 ||
+    !Number.isInteger(fastPeriod) ||
+    fastPeriod < 2 ||
+    fastPeriod > 200 ||
+    !Number.isInteger(slowPeriod) ||
+    slowPeriod <= fastPeriod ||
+    slowPeriod > 500 ||
+    !Number.isFinite(stake) ||
+    stake <= 0 ||
+    stake > 1_000_000
+  ) {
+    return null;
+  }
+
+  return {
+    symbol,
+    startDate,
+    endDate,
+    startingCash,
+    strategy: { fastPeriod, slowPeriod, stake },
+  };
+}
+
+async function fetchYahooHistory(
+  symbol: string,
+  startDate: string,
+  endDate: string
+): Promise<HistoricalBar[]> {
+  const period1 = Math.floor(Date.parse(`${startDate}T00:00:00.000Z`) / 1000);
+  const endExclusive = new Date(`${endDate}T00:00:00.000Z`);
+  endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+  const period2 = Math.floor(endExclusive.getTime() / 1000);
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?period1=${period1}&period2=${period2}&interval=1d&includePrePost=false`;
+  const response = await fetch(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Yahoo Finance returned HTTP ${response.status} for ${symbol}.`);
+  }
+
+  const payload = (await response.json()) as {
+    chart?: {
+      result?: Array<{
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{
+            open?: Array<number | null>;
+            high?: Array<number | null>;
+            low?: Array<number | null>;
+            close?: Array<number | null>;
+            volume?: Array<number | null>;
+          }>;
+        };
+      }>;
+      error?: { description?: string } | null;
+    };
+  };
+  const result = payload.chart?.result?.[0];
+  if (!result) {
+    throw new Error(
+      payload.chart?.error?.description || `No historical data found for ${symbol}.`
+    );
+  }
+  const timestamps = result.timestamp ?? [];
+  const quote = result.indicators?.quote?.[0];
+  if (!quote) throw new Error(`Yahoo Finance returned no price history for ${symbol}.`);
+
+  return timestamps.flatMap((timestamp, index) => {
+    const open = quote.open?.[index];
+    const high = quote.high?.[index];
+    const low = quote.low?.[index];
+    const close = quote.close?.[index];
+    const volume = quote.volume?.[index];
+    if (
+      typeof open !== "number" ||
+      typeof high !== "number" ||
+      typeof low !== "number" ||
+      typeof close !== "number" ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      return [];
+    }
+    return [
+      {
+        date: new Date(timestamp * 1000).toISOString().slice(0, 10),
+        open,
+        high,
+        low,
+        close,
+        volume: typeof volume === "number" && Number.isFinite(volume) ? volume : 0,
+      },
+    ];
+  });
+}
+
+function runLocalBacktest(
+  input: BacktestInput,
+  bars: HistoricalBar[]
+): Promise<BacktestResult> {
+  return new Promise((resolve, reject) => {
+    const executable = process.env.PYTHON || "python3";
+    const script = path.join(__dirname, "quant", "backtest.py");
+    const child = spawn(executable, [script], { cwd: __dirname });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (error?: Error, result?: BacktestResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (error) reject(error);
+      else if (result) resolve(result);
+      else reject(new Error("Backtest process returned no result."));
+    };
+    const timeout = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(new Error("Local Backtrader process timed out."));
+    }, 30_000);
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+      if (stdout.length > 2_000_000) {
+        child.kill("SIGKILL");
+        finish(new Error("Backtest result exceeded the output limit."));
+      }
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      finish(new Error(`Unable to start Python (${executable}): ${error.message}`));
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        finish(new Error(stderr.trim() || `Backtrader exited with status ${code}.`));
+        return;
+      }
+      try {
+        finish(undefined, JSON.parse(stdout) as BacktestResult);
+      } catch {
+        finish(new Error("Backtrader returned invalid JSON."));
+      }
+    });
+    child.stdin.on("error", (error) => {
+      finish(new Error(`Could not send market history to Backtrader: ${error.message}`));
+    });
+    child.stdin.end(JSON.stringify({ ...input, bars }));
+  });
+}
+
+async function proxyBrokerControl(
+  req: Request,
+  res: Response,
+  endpoint: "status" | "account" | "arm" | "stop"
+): Promise<void> {
+  const expectedEmail = process.env.BROKER_OPERATOR_EMAIL?.trim().toLowerCase();
+  const executorUrl = process.env.BROKER_EXECUTOR_URL?.trim().replace(/\/+$/, "");
+  if (!expectedEmail || !executorUrl) {
+    res.status(503).json({ error: "Broker executor is not configured on this app." });
+    return;
+  }
+
+  const authenticatedHeader = req.get("x-goog-authenticated-user-email") ?? "";
+  const authenticatedEmail = authenticatedHeader
+    .replace(/^accounts\.google\.com:/i, "")
+    .trim()
+    .toLowerCase();
+  if (!authenticatedEmail || authenticatedEmail !== expectedEmail) {
+    res.status(403).json({ error: "This Google account is not authorized to control the broker." });
+    return;
+  }
+  if (endpoint === "arm" && req.body?.reconciled !== true) {
+    res.status(400).json({ error: "Explicit broker reconciliation confirmation is required." });
+    return;
+  }
+
+  try {
+    const tokenUrl = new URL(
+      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+    );
+    tokenUrl.searchParams.set("audience", executorUrl);
+    tokenUrl.searchParams.set("format", "full");
+    const tokenResponse = await fetch(tokenUrl, {
+      headers: { "Metadata-Flavor": "Google" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!tokenResponse.ok) {
+      throw new Error(`Metadata server returned HTTP ${tokenResponse.status}.`);
+    }
+    const token = await tokenResponse.text();
+    const executorPath =
+      endpoint === "status" || endpoint === "account"
+        ? endpoint
+        : `control/${endpoint}`;
+    const requestHeaders: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
+    const requestBody =
+      endpoint === "arm" ? JSON.stringify({ reconciled: true }) : undefined;
+    if (requestBody) requestHeaders["Content-Type"] = "application/json";
+    const response = await fetch(`${executorUrl}/${executorPath}`, {
+      method: endpoint === "status" || endpoint === "account" ? "GET" : "POST",
+      headers: requestHeaders,
+      body: requestBody,
+      signal: AbortSignal.timeout(12_000),
+    });
+    const payload = (await response.json().catch(() => ({}))) as {
+      detail?: string;
+      error?: string;
+    };
+    if (!response.ok) {
+      res.status(response.status).json({
+        error: payload.detail || payload.error || "Broker executor request failed.",
+      });
+      return;
+    }
+    res.json(payload);
+  } catch (error) {
+    console.error("Broker executor proxy failed:", error);
+    res.status(502).json({ error: "Broker executor could not be reached." });
+  }
+}
+
 async function fetchYahooQuote(
   rawSymbol: string,
   range = "1d",
   interval = "5m"
 ): Promise<YahooQuoteResult> {
   const symbol = rawSymbol.trim().toUpperCase();
-  if (!SYMBOL_RE.test(symbol)) {
+  if (!isStockSymbol(symbol)) {
     throw new Error(`Invalid ticker symbol: ${rawSymbol}`);
   }
   const safeRange = VALID_RANGES.has(range) ? range : "1d";
@@ -161,6 +449,19 @@ function createApp() {
       cloudAvailable: Boolean(process.env.GEMINI_API_KEY),
       serverTime: new Date().toISOString(),
     });
+  });
+
+  app.get("/api/broker/status", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "status");
+  });
+  app.get("/api/broker/account", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "account");
+  });
+  app.post("/api/broker/arm", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "arm");
+  });
+  app.post("/api/broker/stop", (req: Request, res: Response) => {
+    void proxyBrokerControl(req, res, "stop");
   });
 
   app.post("/api/chat", async (req: Request, res: Response) => {
@@ -400,7 +701,7 @@ function createApp() {
     const range = String(req.query.range ?? "1d").trim();
     const interval = String(req.query.interval ?? "5m").trim();
 
-    if (!SYMBOL_RE.test(symbol)) {
+    if (!isStockSymbol(symbol)) {
       res.status(400).json({ error: "Invalid ticker symbol format." });
       return;
     }
@@ -419,11 +720,11 @@ function createApp() {
   });
 
   app.get("/api/market/quotes", async (req: Request, res: Response) => {
-    const raw = String(req.query.symbols ?? "NVDA,AAPL,TSLA,SPY,BTC-USD,ETH-USD");
+    const raw = String(req.query.symbols ?? "NVDA,AAPL,TSLA,SPY,MSFT");
     const symbols = raw
       .split(",")
       .map((s) => s.trim().toUpperCase())
-      .filter((s) => SYMBOL_RE.test(s))
+      .filter(isStockSymbol)
       .slice(0, 14);
 
     if (symbols.length === 0) {
@@ -454,6 +755,29 @@ function createApp() {
     res.json({ quotes: results, errors, updatedAt: new Date().toISOString() });
   });
 
+  app.post("/api/backtest", async (req: Request, res: Response) => {
+    const input = parseBacktestInput(req.body);
+    if (!input) {
+      res.status(400).json({ error: "Invalid backtest parameters or stock symbol." });
+      return;
+    }
+    try {
+      const bars = await fetchYahooHistory(input.symbol, input.startDate, input.endDate);
+      if (bars.length < input.strategy.slowPeriod) {
+        res.status(422).json({
+          error: `Yahoo Finance returned ${bars.length} daily bars; at least ${input.strategy.slowPeriod} are needed for this strategy.`,
+        });
+        return;
+      }
+      const result = await runLocalBacktest(input, bars);
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : "Local stock backtest failed.",
+      });
+    }
+  });
+
   return app;
 }
 
@@ -477,8 +801,8 @@ async function start() {
     }
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`CipherLocal AI Suite server listening on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`CipherLocal AI Suite server listening on http://${HOST}:${PORT}`);
   });
 }
 

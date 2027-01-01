@@ -1,9 +1,12 @@
 import type {
   ChatMessage,
   ModelEntry,
+  MarketQuote,
+  PaperPortfolio,
   PluginDefinition,
   WorkspaceFile,
 } from "../types/suite";
+import { isStockSymbol } from "./marketSymbols";
 
 export interface StreamInferenceOptions {
   model: ModelEntry;
@@ -318,4 +321,113 @@ export async function probeLocalEndpoint(
           : `Could not reach ${clean}. Check that Ollama/LM Studio is running locally.`,
     };
   }
+}
+
+export interface PaperTradeSuggestion {
+  action: "buy" | "sell" | "hold";
+  symbol: string;
+  shares: number;
+}
+
+export async function requestPaperTradeSuggestion(options: {
+  model: ModelEntry;
+  ollamaEndpoint: string;
+  ollamaModelName: string;
+  symbols: string[];
+  quotes: Record<string, MarketQuote>;
+  portfolio: PaperPortfolio;
+  maxOrderUsd: number;
+  signal: AbortSignal;
+}): Promise<PaperTradeSuggestion> {
+  const { model, ollamaEndpoint, ollamaModelName, symbols, quotes, portfolio } = options;
+  if (model.backend !== "ollama" || model.family !== "Qwen") {
+    throw new Error("Paper automation requires a local Ollama Qwen model.");
+  }
+  const baseUrl = ollamaEndpoint.replace(/\/+$/, "");
+  let endpoint: URL;
+  try {
+    endpoint = new URL(baseUrl);
+  } catch {
+    throw new Error("Configure a valid local Ollama endpoint before enabling automation.");
+  }
+  if (
+    endpoint.protocol !== "http:" ||
+    !["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)
+  ) {
+    throw new Error("Automated paper trading only connects to an Ollama service on this machine.");
+  }
+  if (symbols.length === 0 || symbols.some((symbol) => !isStockSymbol(symbol))) {
+    throw new Error("Paper automation requires a non-empty stock allowlist.");
+  }
+
+  const modelName = model.hfRepo ? `hf.co/${model.hfRepo}` : ollamaModelName || model.name;
+  const request = await fetch(`${baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: options.signal,
+    body: JSON.stringify({
+      model: modelName,
+      stream: false,
+      format: "json",
+      temperature: 0.1,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You generate exactly one paper-trading suggestion for stocks. Return only JSON with exactly these fields: action (buy, sell, or hold), symbol (one allowlisted ticker), shares (a finite positive number for buy/sell, 0 for hold). Never request a live broker order. If data is insufficient, choose hold. Buy only symbols with no current position; sell only symbols currently held. Keep the requested order's notional at or below the supplied order limit.",
+        },
+        {
+          role: "user",
+          content: JSON.stringify({
+            allowlist: symbols,
+            maxOrderUsd: options.maxOrderUsd,
+            quotes: symbols.map((symbol) => quotes[symbol]).filter(Boolean),
+            paperPortfolio: {
+              cash: portfolio.cash,
+              positions: portfolio.positions.filter((position) =>
+                symbols.includes(position.symbol)
+              ),
+            },
+          }),
+        },
+      ],
+    }),
+  });
+  if (!request.ok) {
+    throw new Error(
+      `Local Qwen endpoint returned HTTP ${request.status}; verify Ollama is running with model "${modelName}".`
+    );
+  }
+
+  const response = (await request.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = response.choices?.[0]?.message?.content;
+  if (typeof content !== "string") {
+    throw new Error("Local Qwen returned no paper-trade suggestion.");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    throw new Error("Local Qwen returned malformed JSON; no paper order was made.");
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Local Qwen returned an invalid suggestion; no paper order was made.");
+  }
+  const suggestion = parsed as Record<string, unknown>;
+  const action = suggestion.action;
+  const symbol =
+    typeof suggestion.symbol === "string"
+      ? suggestion.symbol.trim().toUpperCase()
+      : "";
+  const shares = Number(suggestion.shares);
+  if (
+    (action !== "buy" && action !== "sell" && action !== "hold") ||
+    !symbols.includes(symbol) ||
+    (action !== "hold" && (!Number.isFinite(shares) || shares <= 0))
+  ) {
+    throw new Error("Local Qwen returned an out-of-policy suggestion; no paper order was made.");
+  }
+  return { action, symbol, shares: action === "hold" ? 0 : shares };
 }

@@ -45,7 +45,7 @@ interface ChatViewProps {
 const STARTER_PROMPTS = [
   "Write a Python script to compute SMA(5), SMA(10), and RSI(14) from CIPHER_CONTEXT quotes.",
   "Compare abliterated Qwen2.5 7B vs Llama 3.1 8B for offline quantitative workflows.",
-  "Design a risk-capped position sizing formula for a $100k Robinhood paper portfolio.",
+  "Design a risk-capped position sizing formula for a $100k stock paper portfolio.",
   "Summarize my attached workspace files and flag any missing config fields.",
 ];
 

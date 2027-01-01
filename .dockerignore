@@ -1,0 +1,9 @@
+.git
+.venv
+node_modules
+dist
+coverage
+.env*
+*.log
+rh-executor
+ollama-brain

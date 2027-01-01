@@ -12,6 +12,7 @@ import type {
   MarketQuote,
   PaperPortfolio,
 } from "../types/suite";
+import { isStockSymbol } from "../lib/marketSymbols";
 
 interface MarketsViewProps {
   quotes: Record<string, MarketQuote>;
@@ -112,6 +113,7 @@ export function MarketsView({
 }: MarketsViewProps) {
   const [tab, setTab] = useState<"trading" | "connectors">("trading");
   const [newTicker, setNewTicker] = useState("");
+  const [tickerError, setTickerError] = useState<string | null>(null);
   const [side, setSide] = useState<"buy" | "sell">("buy");
   const [orderType, setOrderType] = useState<"market" | "limit">("market");
   const [qty, setQty] = useState("10");
@@ -143,7 +145,12 @@ export function MarketsView({
     e.preventDefault();
     const sym = newTicker.trim().toUpperCase();
     if (!sym) return;
+    if (!isStockSymbol(sym)) {
+      setTickerError("Enter a valid stock or ETF ticker symbol.");
+      return;
+    }
     onAddTicker(sym);
+    setTickerError(null);
     setNewTicker("");
   };
 
@@ -181,7 +188,7 @@ export function MarketsView({
                   : "text-[#98A2B3] hover:text-[#E6E9EF]"
               }`}
             >
-              Robinhood Paper & Live Feed
+              Stock Paper Trading & Live Quotes
             </button>
             <button
               type="button"
@@ -343,7 +350,7 @@ export function MarketsView({
                       type="text"
                       value={newTicker}
                       onChange={(e) => setNewTicker(e.target.value)}
-                      placeholder="Add ticker (e.g. AMD)"
+                      placeholder="Add stock (e.g. AMD)"
                       className="w-40 rounded-md border border-white/[0.1] bg-[#0B0D11] px-2.5 py-1.5 font-mono text-xs uppercase text-[#E6E9EF] outline-none focus:border-emerald-500/60"
                     />
                     <button
@@ -354,6 +361,9 @@ export function MarketsView({
                       <span>Add</span>
                     </button>
                   </form>
+                  {tickerError && (
+                    <span className="text-[11px] text-red-400">{tickerError}</span>
+                  )}
                   <span className="text-[11px] text-[#667085]">
                     Source: Yahoo Finance public chart API via local proxy
                   </span>

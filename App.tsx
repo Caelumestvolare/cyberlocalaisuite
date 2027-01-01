@@ -18,9 +18,12 @@ import type {
   ConnectorConfig,
   Conversation,
   EncryptedEnvelope,
+  BacktestTrade,
   MarketQuote,
   ModelEntry,
   PaperOrder,
+  PaperAutomationSettings,
+  PaperPortfolio,
   PluginDefinition,
   PythonRunResult,
   SuiteData,
@@ -42,9 +45,10 @@ import {
   wipeLocalVault,
   type VaultSession,
 } from "./lib/storage";
-import { streamInference } from "./lib/inference";
+import { requestPaperTradeSuggestion, streamInference } from "./lib/inference";
 import { runPythonCode } from "./lib/pyodide";
 import { executePlugin } from "./lib/pluginRunner";
+import { isStockSymbol } from "./lib/marketSymbols";
 import { ChatView } from "./components/ChatView";
 import { ModelsView } from "./components/ModelsView";
 import { FilesView } from "./components/FilesView";
@@ -53,6 +57,9 @@ import { PythonLabView } from "./components/PythonLabView";
 import { MarketsView } from "./components/MarketsView";
 import { PluginsView } from "./components/PluginsView";
 import { VaultView } from "./components/VaultView";
+import { BacktestView } from "./components/BacktestView";
+import { AutomationView } from "./components/AutomationView";
+import { BrokerView } from "./components/BrokerView";
 
 const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: typeof MessageSquare }> = [
   { id: "chat", label: "Chat", icon: MessageSquare },
@@ -61,6 +68,9 @@ const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: typeof MessageSquare }
   { id: "prompts", label: "System Prompts", icon: SlidersHorizontal },
   { id: "python", label: "Python Lab", icon: TerminalSquare },
   { id: "markets", label: "Market Feeds", icon: TrendingUp },
+  { id: "backtest", label: "Backtest", icon: TrendingUp },
+  { id: "automation", label: "Automation", icon: TrendingUp },
+  { id: "broker", label: "Live Broker", icon: ShieldCheck },
   { id: "plugins", label: "Plugins", icon: Puzzle },
   { id: "vault", label: "Vault", icon: ShieldCheck },
 ];
@@ -71,10 +81,27 @@ const VIEW_TITLES: Record<ViewId, string> = {
   files: "Workspace Files",
   prompts: "System Prompts",
   python: "Python Lab",
-  markets: "Market Feeds & Robinhood",
+  markets: "Stock Market Feeds & Paper Trading",
+  backtest: "Stock Backtests",
+  automation: "Paper Automation",
+  broker: "Robinhood Automation",
   plugins: "Modular Plugins",
   vault: "Encryption Vault",
 };
+
+function getPortfolioEquity(
+  portfolio: PaperPortfolio,
+  quotes: Record<string, MarketQuote>
+): number {
+  return (
+    portfolio.cash +
+    portfolio.positions.reduce(
+      (total, position) =>
+        total + position.shares * (quotes[position.symbol]?.price ?? position.avgCost),
+      0
+    )
+  );
+}
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -95,10 +122,16 @@ export default function App() {
   const [quotes, setQuotes] = useState<Record<string, MarketQuote>>({});
   const [quotesLoading, setQuotesLoading] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
+  const [automationStatus, setAutomationStatus] = useState("");
 
   const [pythonCode, setPythonCode] = useState<string>(
     () => createInitialSuiteData().files[0]?.content ?? 'print("Hello CipherLocal")'
   );
+  const automationRunRef = useRef<() => Promise<void>>(async () => {});
+  const automationAbortRef = useRef<AbortController | null>(null);
+  const automationInFlightRef = useRef(false);
+  const automationEnabledRef = useRef(false);
+  automationEnabledRef.current = data.settings.paperAutomation.enabled;
 
   // Hydrate from IndexedDB on boot
   useEffect(() => {
@@ -114,8 +147,74 @@ export default function App() {
           const existing = await loadPlainSuiteData();
           if (!mounted) return;
           if (existing && existing.schemaVersion === 1) {
-            setData(existing);
-            const firstPy = existing.files.find((f) => f.language === "python");
+            const watchlist = existing.settings.watchlist.filter(isStockSymbol);
+            const selectedSymbol = isStockSymbol(existing.settings.selectedSymbol)
+              ? existing.settings.selectedSymbol
+              : watchlist[0] || "NVDA";
+            const connectors: ConnectorConfig[] = existing.connectors
+              .filter((connector) =>
+                ["yahoo_finance", "paper_ledger", "robinhood_paper"].includes(
+                  String(connector.provider)
+                )
+              )
+              .map((connector) =>
+                String(connector.provider) === "yahoo_finance"
+                  ? { ...connector, provider: "yahoo_finance" }
+                  : {
+                      ...connector,
+                      name: "Local Stock Paper Ledger",
+                      provider: "paper_ledger",
+                      endpointUrl: "indexeddb://local-vault/portfolio",
+                      accountLabel: "Local simulated orders only",
+                      notes: "Paper orders use current Yahoo Finance quotes and never reach a broker.",
+                    }
+              );
+            const defaultAutomation = createInitialSuiteData().settings.paperAutomation;
+            const savedAutomation = existing.settings.paperAutomation;
+            const paperAutomation: PaperAutomationSettings = {
+              ...defaultAutomation,
+              ...savedAutomation,
+              symbols: (savedAutomation?.symbols ?? defaultAutomation.symbols).filter(
+                isStockSymbol
+              ),
+            };
+            const usesWelcomeDefault = existing.activeConversationId === "conv-welcome";
+            const migrated: SuiteData = {
+              ...existing,
+              connectors,
+              settings: {
+                ...existing.settings,
+                watchlist,
+                selectedSymbol,
+                activeModelId:
+                  usesWelcomeDefault &&
+                  ["cloud:gemini-helium", "hf:mlabonne/Qwen2.5-7B-Instruct-abliterated"].includes(
+                    existing.settings.activeModelId
+                  )
+                    ? "ollama:huihui-qwen3.5-4b-abliterated"
+                    : existing.settings.activeModelId,
+                ollamaModelName:
+                  existing.settings.ollamaModelName ===
+                  "hf.co/mlabonne/Qwen2.5-7B-Instruct-abliterated"
+                    ? "huihui-qwen3.5-4b-abliterated"
+                    : existing.settings.ollamaModelName,
+                paperAutomation,
+              },
+              conversations: existing.conversations.map((conversation) =>
+                usesWelcomeDefault &&
+                conversation.id === "conv-welcome" &&
+                ["cloud:gemini-helium", "hf:mlabonne/Qwen2.5-7B-Instruct-abliterated"].includes(
+                  conversation.modelId
+                )
+                  ? {
+                      ...conversation,
+                      modelId: "ollama:huihui-qwen3.5-4b-abliterated",
+                    }
+                  : conversation
+              ),
+            };
+            setData(migrated);
+            const firstPy = migrated.files.find((f) => f.language === "python");
             if (firstPy) setPythonCode(firstPy.content);
           } else {
             const fresh = createInitialSuiteData();
@@ -500,15 +599,16 @@ export default function App() {
     orderType: "market" | "limit";
     qty: number;
     limitPrice?: number;
+    priceOverride?: number;
   }): { ok: boolean; error?: string } => {
     const sym = order.symbol.toUpperCase();
     const quote = quotes[sym];
     const execPrice =
       order.orderType === "limit" && order.limitPrice && order.limitPrice > 0
         ? order.limitPrice
-        : quote?.price ?? 0;
+        : order.priceOverride ?? quote?.price ?? 0;
 
-    if (execPrice <= 0 || order.qty <= 0) {
+    if (!Number.isFinite(execPrice) || execPrice <= 0 || !Number.isFinite(order.qty) || order.qty <= 0) {
       return { ok: false, error: "Refresh live quotes or specify a valid limit price." };
     }
 
@@ -575,6 +675,213 @@ export default function App() {
     return { ok: true };
   };
 
+  const handleApplyBacktestTrade = (trade: BacktestTrade) => {
+    if (!quotes[trade.symbol]) {
+      return {
+        ok: false,
+        error: `Refresh the live quote for ${trade.symbol} before applying this paper order.`,
+      };
+    }
+    return handlePlaceOrder({
+      symbol: trade.symbol,
+      side: trade.side,
+      orderType: "market",
+      qty: trade.qty,
+    });
+  };
+
+  const handleUpdatePaperAutomation = (paperAutomation: PaperAutomationSettings) => {
+    setData((prev) => ({
+      ...prev,
+      settings: { ...prev.settings, paperAutomation },
+    }));
+  };
+
+  const handleTogglePaperAutomation = (enabled: boolean) => {
+    const config = data.settings.paperAutomation;
+    const today = new Date().toISOString().slice(0, 10);
+    if (enabled && config.haltedDate === today) {
+      setAutomationStatus("Daily loss limit was reached. Automation can restart tomorrow.");
+      return;
+    }
+    if (enabled && (!config.symbols.length || !config.symbols.some(isStockSymbol))) {
+      setAutomationStatus("Select at least one allowed stock before starting.");
+      return;
+    }
+    if (enabled && (activeModel.backend !== "ollama" || activeModel.family !== "Qwen")) {
+      setAutomationStatus("Select a local Ollama Qwen model before starting.");
+      return;
+    }
+
+    automationEnabledRef.current = enabled;
+    if (!enabled) automationAbortRef.current?.abort();
+    handleUpdatePaperAutomation({
+      ...config,
+      enabled,
+      dayStartDate: enabled ? today : config.dayStartDate,
+      dayStartEquity: enabled ? null : config.dayStartEquity,
+    });
+    setAutomationStatus(
+      enabled
+        ? "Automation started. Local Qwen checks the allowlist every five minutes."
+        : "Automation stopped. No further paper orders will be placed."
+    );
+  };
+
+  const runPaperAutomationCycle = async () => {
+    if (!automationEnabledRef.current || automationInFlightRef.current) return;
+    automationInFlightRef.current = true;
+    const controller = new AbortController();
+    automationAbortRef.current = controller;
+    const config = data.settings.paperAutomation;
+    const today = new Date().toISOString().slice(0, 10);
+    try {
+      if (config.haltedDate === today) {
+        automationEnabledRef.current = false;
+        handleUpdatePaperAutomation({ ...config, enabled: false });
+        setAutomationStatus("Daily loss limit was reached. Automation is halted until tomorrow.");
+        return;
+      }
+
+      const symbols = config.symbols
+        .filter((symbol) => isStockSymbol(symbol) && data.settings.watchlist.includes(symbol))
+        .slice(0, 10);
+      if (symbols.length === 0) {
+        setAutomationStatus("No allowlisted stocks are currently in the watchlist.");
+        return;
+      }
+      if (activeModel.backend !== "ollama" || activeModel.family !== "Qwen") {
+        setAutomationStatus("Automation paused: select a local Ollama Qwen model.");
+        return;
+      }
+
+      const marketSymbols = [...new Set([
+        ...symbols,
+        ...data.portfolio.positions.map((position) => position.symbol).filter(isStockSymbol),
+      ])].slice(0, 14);
+      const response = await fetch(
+        `/api/market/quotes?symbols=${encodeURIComponent(marketSymbols.join(","))}`,
+        { signal: controller.signal }
+      );
+      const marketData = (await response.json()) as {
+        quotes?: MarketQuote[];
+        errors?: Array<{ symbol: string; error: string }>;
+        error?: string;
+      };
+      if (!response.ok || marketData.error) {
+        throw new Error(marketData.error || `Market quote request failed (HTTP ${response.status}).`);
+      }
+      const freshQuotes = Object.fromEntries(
+        (marketData.quotes ?? []).map((quote) => [quote.symbol, quote])
+      ) as Record<string, MarketQuote>;
+      if (Object.keys(freshQuotes).length === 0) {
+        throw new Error(marketData.errors?.[0]?.error || "No current quotes for the automation allowlist.");
+      }
+      setQuotes((previous) => ({ ...previous, ...freshQuotes }));
+      if (!automationEnabledRef.current) return;
+
+      const equity = getPortfolioEquity(data.portfolio, { ...quotes, ...freshQuotes });
+      let baseline = config.dayStartEquity;
+      if (config.dayStartDate !== today || !Number.isFinite(baseline)) {
+        baseline = equity;
+        handleUpdatePaperAutomation({
+          ...config,
+          dayStartDate: today,
+          dayStartEquity: baseline,
+          haltedDate: null,
+        });
+      }
+      if (baseline !== null && baseline - equity >= config.maxDailyLossUsd) {
+        automationEnabledRef.current = false;
+        handleUpdatePaperAutomation({
+          ...config,
+          enabled: false,
+          dayStartDate: today,
+          dayStartEquity: baseline,
+          haltedDate: today,
+        });
+        setAutomationStatus(
+          `Daily loss limit reached (${(baseline - equity).toFixed(2)} USD). Automation halted for today.`
+        );
+        return;
+      }
+
+      const suggestion = await requestPaperTradeSuggestion({
+        model: activeModel,
+        ollamaEndpoint: data.settings.ollamaEndpoint,
+        ollamaModelName: data.settings.ollamaModelName,
+        symbols,
+        quotes: freshQuotes,
+        portfolio: data.portfolio,
+        maxOrderUsd: config.maxOrderUsd,
+        signal: controller.signal,
+      });
+      if (!automationEnabledRef.current) return;
+      if (suggestion.action === "hold") {
+        setAutomationStatus(`Local Qwen chose to hold. Checked ${symbols.join(", ")}.`);
+        return;
+      }
+
+      const quote = freshQuotes[suggestion.symbol];
+      if (!quote || quote.price <= 0) {
+        setAutomationStatus(`No current ${suggestion.symbol} quote; no paper order was made.`);
+        return;
+      }
+      const position = data.portfolio.positions.find(
+        (item) => item.symbol === suggestion.symbol
+      );
+      if (suggestion.action === "buy" && position) {
+        setAutomationStatus(`${suggestion.symbol} is already held; no additional buy was made.`);
+        return;
+      }
+      if (suggestion.action === "sell" && !position) {
+        setAutomationStatus(`${suggestion.symbol} is not held; no sell order was made.`);
+        return;
+      }
+      const maxShares = config.maxOrderUsd / quote.price;
+      const shares =
+        suggestion.action === "sell" && position
+          ? Math.min(suggestion.shares, position.shares, maxShares)
+          : Math.min(suggestion.shares, maxShares);
+      if (shares <= 0) {
+        setAutomationStatus("Suggested order was smaller than the allowed share size.");
+        return;
+      }
+      const placed = handlePlaceOrder({
+        symbol: suggestion.symbol,
+        side: suggestion.action,
+        orderType: "market",
+        qty: shares,
+        priceOverride: quote.price,
+      });
+      setAutomationStatus(
+        placed.ok
+          ? `Paper ${suggestion.action} placed: ${shares.toFixed(4)} ${suggestion.symbol} at $${quote.price.toFixed(2)}.`
+          : `Paper order rejected: ${placed.error}`
+      );
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setAutomationStatus(err instanceof Error ? err.message : "Paper automation cycle failed.");
+    } finally {
+      automationInFlightRef.current = false;
+      if (automationAbortRef.current === controller) automationAbortRef.current = null;
+    }
+  };
+
+  automationRunRef.current = runPaperAutomationCycle;
+
+  useEffect(() => {
+    if (!data.settings.paperAutomation.enabled || booting || locked) return;
+    void automationRunRef.current();
+    const timer = window.setInterval(() => {
+      void automationRunRef.current();
+    }, 5 * 60 * 1000);
+    return () => {
+      window.clearInterval(timer);
+      automationAbortRef.current?.abort();
+    };
+  }, [data.settings.paperAutomation.enabled, booting, locked]);
+
   if (booting) {
     return (
       <div className="flex h-full items-center justify-center bg-[#0B0D11] text-sm text-[#98A2B3]">
@@ -635,6 +942,8 @@ export default function App() {
           onClick={() => setMobileNavOpen(false)}
         />
       )}
+
+      {view === "broker" && <BrokerView />}
 
       {/* Primary Sidebar */}
       <aside
@@ -948,6 +1257,10 @@ export default function App() {
                   settings: {
                     ...prev.settings,
                     watchlist: prev.settings.watchlist.filter((t) => t !== sym),
+                    paperAutomation: {
+                      ...prev.settings.paperAutomation,
+                      symbols: prev.settings.paperAutomation.symbols.filter((t) => t !== sym),
+                    },
                   },
                 }))
               }
@@ -963,6 +1276,25 @@ export default function App() {
               onResetPortfolio={() =>
                 setData((prev) => ({ ...prev, portfolio: DEFAULT_PORTFOLIO }))
               }
+            />
+          )}
+
+          {view === "backtest" && (
+            <BacktestView
+              defaultSymbol={data.settings.selectedSymbol}
+              onApplyTrade={handleApplyBacktestTrade}
+            />
+          )}
+
+          {view === "automation" && (
+            <AutomationView
+              settings={data.settings.paperAutomation}
+              watchlist={data.settings.watchlist}
+              activeModel={activeModel}
+              status={automationStatus}
+              onChange={handleUpdatePaperAutomation}
+              onToggle={handleTogglePaperAutomation}
+              onRunNow={() => void automationRunRef.current()}
             />
           )}
 
