@@ -46,7 +46,7 @@ EASTERN = ZoneInfo("America/New_York")
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "huihui_ai/qwen3.5-abliterated:4b")
-LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
+LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "true").lower() == "true"
 TOKEN_DIRECTORY = os.getenv("RH_TOKEN_DIRECTORY", "/mnt/rh-tokens")
 ORDER_WAIT_SECONDS = 60
 

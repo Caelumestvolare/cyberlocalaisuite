@@ -136,9 +136,10 @@ unauthenticated access disabled, one instance, concurrency one, a 300-second
 request timeout, `BROKER_STATE_BUCKET`, the private `OLLAMA_URL`, the private
 token-volume mount, the Secret Manager values, and:
 
-```text
-LIVE_TRADING_ENABLED=false
-```
+Set `LIVE_TRADING_ENABLED=true` to expose the guarded live controls. The executor's
+persistent state still starts disarmed; a human must explicitly arm it in the
+Live Broker panel after reviewing the account and reconciling Robinhood orders.
+Set `LIVE_TRADING_ENABLED=false` at any time to disable new trade cycles.
 
 Mount the token bucket at `/mnt/rh-tokens`; set the secrets as environment
 variables from Secret Manager. Before enabling live execution, verify read-only
@@ -159,9 +160,10 @@ read-only connection check, then displays the limits and requires explicit
 confirmation to arm. The server-side emergency stop persists in the state
 bucket.
 
-Only after you verify the private model and executor, account snapshot, order
-state handling, and cancellation behavior should you set
-`LIVE_TRADING_ENABLED=true`. This is a third-party wrapper and not an official
-Robinhood API; live tests can place real orders. Keep the service private behind
-Cloud Run IAM and the app behind IAP. Paper trading and Backtrader remain
-available without broker credentials.
+The executor defaults `LIVE_TRADING_ENABLED` to true when the variable is
+unset, but its persistent state defaults to stopped. Verify the private model,
+read-only account snapshot, order-state handling, and cancellation behavior
+before manually arming. This is a third-party wrapper and not an official
+Robinhood API; an armed scheduler can place real orders. Keep the service
+private behind Cloud Run IAM and the app behind IAP. Paper trading and
+Backtrader remain available without broker credentials.
