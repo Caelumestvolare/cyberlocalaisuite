@@ -289,20 +289,28 @@ async function proxyBrokerControl(
   res: Response,
   endpoint: "status" | "account" | "arm" | "stop"
 ): Promise<void> {
-  const expectedEmail = process.env.BROKER_OPERATOR_EMAIL?.trim().toLowerCase();
+  const normalizeIapEmail = (value: string): string =>
+    value.replace(/^accounts\.google\.com:/i, "").trim().toLowerCase();
+  const expectedEmail = process.env.BROKER_OPERATOR_EMAIL
+    ? normalizeIapEmail(process.env.BROKER_OPERATOR_EMAIL)
+    : "";
   const executorUrl = process.env.BROKER_EXECUTOR_URL?.trim().replace(/\/+$/, "");
   if (!expectedEmail || !executorUrl) {
     res.status(503).json({ error: "Broker executor is not configured on this app." });
     return;
   }
 
-  const authenticatedHeader = req.get("x-goog-authenticated-user-email") ?? "";
-  const authenticatedEmail = authenticatedHeader
-    .replace(/^accounts\.google\.com:/i, "")
-    .trim()
-    .toLowerCase();
-  if (!authenticatedEmail || authenticatedEmail !== expectedEmail) {
-    res.status(403).json({ error: "This Google account is not authorized to control the broker." });
+  const authenticatedHeader = req.get("x-goog-authenticated-user-email")?.trim() ?? "";
+  if (!authenticatedHeader) {
+    res.status(403).json({
+      error: "No IAP-authenticated email reached the app. Check that this request passes through IAP.",
+    });
+    return;
+  }
+  if (normalizeIapEmail(authenticatedHeader) !== expectedEmail) {
+    res.status(403).json({
+      error: "The IAP-authenticated account does not match BROKER_OPERATOR_EMAIL on the app service.",
+    });
     return;
   }
   if (endpoint === "arm" && req.body?.reconciled !== true) {
