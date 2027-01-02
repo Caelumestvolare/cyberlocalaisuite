@@ -1,3 +1,8 @@
+- name: Check GitHub repository and ref
+  run: |
+  echo "repository=$GITHUB_REPOSITORY"
+   echo "ref=$GITHUB_REF"
+          
 name: Deploy to Cloud Run
 
 on:
